@@ -1,0 +1,68 @@
+version: 0.2
+
+# ===================================================================
+# backend-repo 用 buildspec
+# CodeBuild プロジェクト環境変数（infra-repo の codebuild.ts で設定済み）:
+#   IMAGE_REPO_NAME        : ECR リポジトリ名       (backend-app)
+#   CONTAINER_NAME         : ECS コンテナ名          (api-container)
+#   TASK_DEFINITION_FAMILY : タスク定義ファミリー名  (dev-api-task)
+#   CLUSTER_NAME           : ECS クラスター名        (dev-ecs-cluster)
+#   SERVICE_NAME           : ECS サービス名          (dev-api-service)
+#   DOCKERHUB_USERNAME     : Docker Hub ユーザー名   (SSM 経由)
+#   DOCKERHUB_TOKEN        : Docker Hub トークン     (SSM 経由)
+# ===================================================================
+
+phases:
+  install:
+    commands:
+      - pip install -r requirements.txt
+      - export PYTHONPATH=.:$PYTHONPATH
+  pre_build:
+    commands:
+      - SHORT_SHA=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - IMAGE_TAG=${SHORT_SHA}-${CODEBUILD_BUILD_NUMBER}
+      - ECR_REPOSITORY_URI=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com/${IMAGE_REPO_NAME}
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REPOSITORY_URI
+      - echo $DOCKERHUB_TOKEN | docker login --username $DOCKERHUB_USERNAME --password-stdin
+  build:
+    commands:
+      - echo "Running tests..."
+      - pytest tests/ -v
+      - echo "Tests passed."
+      - echo "Building Docker image $ECR_REPOSITORY_URI:$IMAGE_TAG"
+      - docker build -t $ECR_REPOSITORY_URI:$IMAGE_TAG .
+      - docker tag $ECR_REPOSITORY_URI:$IMAGE_TAG $ECR_REPOSITORY_URI
+  post_build:
+    commands:
+      - echo "Pushing Docker images to ECR..."
+      - docker push $ECR_REPOSITORY_URI:$IMAGE_TAG
+      - echo "Docker images pushed successfully."
+      - |
+        echo "Fetching current task definition: $TASK_DEFINITION_FAMILY"
+        CURRENT_TASK_DEF=$(aws ecs describe-task-definition \
+          --task-definition $TASK_DEFINITION_FAMILY \
+          --query 'taskDefinition' \
+          --output json)
+        NEW_TASK_DEF=$(echo $CURRENT_TASK_DEF | python3 -c "
+        import json, sys
+        td = json.load(sys.stdin)
+        for c in td['containerDefinitions']:
+            if c['name'] == '${CONTAINER_NAME}':
+                c['image'] = '${ECR_REPOSITORY_URI}:${IMAGE_TAG}'
+                c.pop('command', None)
+        for key in ['taskDefinitionArn', 'revision', 'status', 'requiresAttributes',
+                    'compatibilities', 'registeredAt', 'registeredBy']:
+            td.pop(key, None)
+        print(json.dumps(td))
+        ")
+        NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+          --cli-input-json "$NEW_TASK_DEF" \
+          --query 'taskDefinition.taskDefinitionArn' \
+          --output text)
+        echo "New task definition registered: $NEW_TASK_DEF_ARN"
+        aws ecs update-service \
+          --cluster $CLUSTER_NAME \
+          --service $SERVICE_NAME \
+          --task-definition $NEW_TASK_DEF_ARN \
+          --force-new-deployment
+        echo "ECS Native Blue/Green deployment initiated successfully."
